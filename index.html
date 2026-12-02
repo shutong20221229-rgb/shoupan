@@ -1040,6 +1040,61 @@ function applyQuote(s,q){
   return true;
 }
 
+
+// ---------- 浏览器直连腾讯行情（静态站可用，无需后端） ----------
+function tencentSym(code,market){
+  if(market==='us') return 'us'+String(code).toUpperCase();
+  const c=String(code);
+  if(/^6/.test(c)) return 'sh'+c;
+  if(/^(0|3)/.test(c)) return 'sz'+c;
+  if(/^(4|8)/.test(c)) return 'bj'+c;
+  return 'sh'+c;
+}
+async function fetchDirectTencent(codes,market){
+  const syms=codes.map(c=>tencentSym(c,market)).join(',');
+  const url='https://qt.gtimg.cn/q='+syms;
+  const r=await fetch(url,{cache:'no-store'});
+  if(!r.ok) throw new Error('direct HTTP '+r.status);
+  const buf=await r.arrayBuffer();
+  let txt;
+  try{ txt=new TextDecoder('gbk').decode(buf) }catch(e){ txt=new TextDecoder('utf-8').decode(buf) }
+  const rows=[]; const errors=[];
+  const now=Date.now();
+  txt.split(';').forEach(line=>{
+    const m=line.match(/v_([a-zA-Z0-9]+)="([^"]*)"/);
+    if(!m) return;
+    const f=m[2].split('~');
+    if(f.length<35) return;
+    const price=Number(f[3]);
+    if(!isFinite(price)||price<=0) return;
+    const rawCode=m[1].replace(/^(sh|sz|bj|us)/i,'');
+    let ts=null, lat=null, stale=false;
+    const t=f[30]||'';
+    let dt=null;
+    if(/^\d{14}$/.test(t)){
+      dt=new Date(t.slice(0,4)+'-'+t.slice(4,6)+'-'+t.slice(6,8)+'T'+t.slice(8,10)+':'+t.slice(10,12)+':'+t.slice(12,14)+'+08:00');
+    }else if(t){
+      const iso=t.replace(' ','T');
+      dt=new Date(market==='us'?(iso+'-05:00'):(iso+'+08:00'));
+      if(isNaN(dt.getTime())) dt=new Date(iso+'Z');
+    }
+    if(dt&&!isNaN(dt.getTime())){ lat=Math.max(0,Math.round((now-dt.getTime())/1000)); ts=dt.toISOString(); stale=lat>900 }
+    rows.push({
+      code: rawCode, market: market===('us')?'us':'cn', name:f[1],
+      price: price, pct_change:Number(f[32])||0, pre_close:Number(f[4])||null,
+      volume:Number(f[6])||null, volume_unit: market==='us'?'股':'手',
+      amount:null, amount_unit: market==='us'?'USD':'元',
+      ts: ts, latency_s: lat, stale: stale,
+      source:'tencent-direct', currency: market==='us'?'USD':'CNY',
+      vol_ratio:null
+    });
+  });
+  if(!rows.length) throw new Error('直连无有效数据');
+  const fresh=rows.some(x=>!x.stale);
+  return {ok:true, market:market, session:fresh?'open':'closed',
+    session_label:fresh?'交易时段':'休市/收盘', extended:false,
+    data:rows, errors:[], direct:true};
+}
 async function pollQuotes(){
   if(!watch.length) return {ok:true};
   const codes=watch.map(w=>w.code).join(',');
@@ -1070,6 +1125,28 @@ async function pollQuotes(){
     return {ok:true,j};
   }catch(e){
     if(reqMkt!==mkt) return {ok:false,error:'market switched'};
+    // 后端不可达时，降级为浏览器直连腾讯行情（静态站可用）
+    try{
+      const dj=await fetchDirectTencent(watch.map(w=>w.code), reqMkt);
+      if(reqMkt!==mkt) return {ok:false,error:'market switched'};
+      const dmap={};
+      (dj.data||[]).forEach(q=>{ dmap[String(q.code)]=q });
+      let applied2=0;
+      watch.forEach(s2=>{
+        const q=dmap[String(s2.code)]||dmap[String(s2.code).toUpperCase()];
+        if(q&&applyQuote(s2,q)) applied2++;
+      });
+      if(applied2){
+        live.ok=true; live.fails=0;
+        live.source='腾讯直连'; live.degraded=false;
+        live.latency=dj.data[0]?dj.data[0].latency_s:null;
+        live.ts=Date.now(); live.errors=[]; live.direct=true;
+        live.session=dj.session; live.sessionLabel=dj.session_label;
+        live.extended=false; live.market=dj.market;
+        live.stale=(dj.data||[]).some(q=>q.stale);
+        return {ok:true,j:dj};
+      }
+    }catch(e2){ /* 直连也失败，走下面的中断分支 */ }
     live.fails++; live.ok=false;
     return {ok:false,error:String(e.message||e)};
   }
