@@ -1,0 +1,25 @@
+# 依赖
+node_modules/
+venv/
+.venv/
+
+# 构建产物
+dist/
+build/
+
+# 本地配置与凭证（务必不要提交）
+.env
+.env.*
+*.key
+*.pem
+config.local.*
+secrets.*
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 日志
+*.log
